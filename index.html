@@ -74,7 +74,7 @@ details summary{cursor:pointer;color:var(--acc);font-size:14px}
 </style>
 <!-- 設定（CLIENT_ID・API_URL）→ 画面の処理 → Googleログイン の順に読み込む -->
 <script src="config.js?v=4"></script>
-<script src="app.js?v=5"></script>
+<script src="app.js?v=6"></script>
 </head>
 <body>
 <div class="wrap">
@@ -107,8 +107,10 @@ details summary{cursor:pointer;color:var(--acc);font-size:14px}
 
     <!-- 申請タブ -->
     <section id="v-new">
-      <div class="card">
+      <div class="card" id="formCard">
         <h3 id="formTitle">立替の申請</h3>
+        <!-- 詳細（一覧の「詳細」で開く）の見出し：番号・申請者・状態・記録（2026-12-09） -->
+        <div id="viewBox" hidden style="margin-bottom:8px"></div>
         <!-- 代理入力（承認者だけに出す。規程6条2項：アプリを使えない人の分は代表が入力する） -->
         <div id="proxyBox" hidden>
           <div class="chk"><input type="checkbox" id="f_proxy"><label for="f_proxy">代理入力（アプリを使えない人の分を入力する）</label></div>
@@ -208,6 +210,8 @@ details summary{cursor:pointer;color:var(--acc);font-size:14px}
         <div class="row">
           <button class="btn" id="btnSubmit">申請する</button>
           <button class="btn ghost" id="btnCancelEdit" hidden>修正をやめる</button>
+          <button class="btn ghost" id="btnBack" hidden>一覧に戻る</button>
+          <button class="btn" id="btnCopy" hidden>この内容で複製</button>
         </div>
         <div id="formMsg"></div>
       </div>

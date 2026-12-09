@@ -63,7 +63,8 @@
     settings: null,  // { company, approverName, foundingCap, cats, pays }
     today: '',       // サーバーの今日（日本時間 YYYY-MM-DD）
     expenses: [],
-    editing: null,   // 修正中の申請 { id, rev }
+    editing: null,   // 修正中の申請 { id, rev }（詳細を見ているときは { view: true, id, rev, role }）
+    viewing: null,   // 詳細を見ている申請 { id, snap }。snap は詳細を開く前の申請欄の控え（戻るときに元に戻す）
     filter: 'all',   // 一覧の状態の絞り込み
     tab: 'new',
     busy: false,     // 保存中（二重送信を防ぐ）
@@ -272,6 +273,7 @@
     S.me = null;
     S.expenses = [];
     S.people = [];
+    if (S.viewing) endView();
     S.editing = null;
     if (window.google && google.accounts && google.accounts.id) google.accounts.id.disableAutoSelect();
     $('app').hidden = true;
@@ -308,6 +310,8 @@
    * ===================================================================== */
 
   function showTab(t) {
+    // 詳細を見たまま別のタブへ移ったら、申請欄を詳細を開く前の状態に戻す
+    if (S.viewing && t !== 'new') endView();
     S.tab = t;
     banner(''); // 前の操作のお知らせは、別のタブでは紛らわしいので消す
     ['new', 'list', 'settle', 'doc'].forEach(function (k) { $('v-' + k).hidden = (k !== t); });
@@ -449,6 +453,14 @@
 
   /** 添付の一覧を描く（× で申請から外す。ドライブのファイルは残る） */
   function renderFiles() {
+    // 詳細を見ているときは、開くボタンだけ出す
+    if (S.viewing) {
+      $('fileList').innerHTML = S.files.length ? S.files.map(function (f) {
+        return '<button class="fbtn" data-act="file" data-fid="' + esc(f.id) + '">📎 ' + esc(FILE_KIND_LABEL[f.kind] || f.kind) + '：' + esc(f.name) + '</button>';
+      }).join('') : '<span class="mute">添付なし</span>';
+      $('f_file').disabled = true;
+      return;
+    }
     $('fileList').innerHTML = S.files.map(function (f, i) {
       return '<span class="tag">' + esc(FILE_KIND_LABEL[f.kind] || f.kind) + '：' + esc(f.name) +
         ' <button class="link" data-fdel="' + i + '" title="外す" style="padding:0 2px">×</button></span>';
@@ -487,16 +499,19 @@
     formHints();
   }
 
-  /** 一覧の「修正して再申請」：申請欄に今の内容を入れる */
-  function startEdit(e) {
-    var trip = e.kind === 'trip';
-    // 確認が要るかの表示のため、申請者の役割を控える（代理入力の相手なら候補から探す）
+  /** 確認が要るかの表示のため、申請者の役割を調べる（代理入力の相手なら候補から探す） */
+  function applicantRole(e) {
     var who = S.people.filter(function (p) { return p.name === e.applicantName; })[0];
-    S.editing = { id: e.id, rev: e.rev, role: e.proxy ? (who ? who.role : '') : (S.me ? S.me.role : '') };
-    S.files = (e.files || []).slice();
-    // 段階は修正では変えない（サーバーも今の行の段階で確かめる）
+    return e.proxy ? (who ? who.role : '') : (S.me ? S.me.role : '');
+  }
+
+  /**
+   * 申請欄に、申請 e の中身を入れる（修正・詳細・複製で共通）。
+   * 欄の値を入れるだけで、押せる・押せないの切り替えと添付（S.files）は呼び出し側で行う。
+   */
+  function fillForm(e) {
+    var trip = e.kind === 'trip';
     $('f_mode').value = e.phase === 'plan' ? 'plan' : 'settle';
-    $('f_mode').disabled = true;
     $('f_kind').value = trip ? 'trip' : 'normal';
     $('f_date').value = trip ? S.today : e.date;
     $('f_payee').value = trip ? '' : e.payee;
@@ -519,14 +534,25 @@
     $('f_quote').checked = !!e.quote;
     $('f_notice').checked = !!e.notice;
     $('f_related').checked = !!e.related;
-    // 代理入力の印と申請者は、修正では変えられない（表示だけ）
     $('f_proxy').checked = !!e.proxy;
+    $('f_applicant').value = e.proxy ? e.applicantName : '';
+  }
+
+  /** 一覧の「修正して再申請」：申請欄に今の内容を入れる */
+  function startEdit(e) {
+    if (S.viewing) endView();
+    S.editing = { id: e.id, rev: e.rev, role: applicantRole(e) };
+    S.files = (e.files || []).slice();
+    fillForm(e);
+    // 段階は修正では変えない（サーバーも今の行の段階で確かめる）
+    $('f_mode').disabled = true;
+    // 代理入力の印と申請者は、修正では変えられない（表示だけ）
     $('f_proxy').disabled = true;
-    if (e.proxy) $('f_applicant').value = e.applicantName;
     $('f_applicant').disabled = true;
     renderFiles();
     $('formTitle').textContent = (e.phase === 'plan' ? '事前申請を修正（' : '修正して再申請（') + e.id + '）';
     $('btnSubmit').textContent = '再申請する';
+    $('btnCancelEdit').textContent = '修正をやめる';
     $('btnCancelEdit').hidden = false;
     formHints();
     note($('formMsg'), '');
@@ -554,8 +580,145 @@
     formHints();
   }
 
+  /* ---------------------------------------------------------------------
+   * 詳細（申請したときの画面で見る）と複製（2026-12-09）
+   * --------------------------------------------------------------------- */
+
+  /** 申請欄の入力部品（添付の選択も含む） */
+  function formFields() {
+    return Array.prototype.slice.call($('formCard').querySelectorAll('input, select, textarea'));
+  }
+
+  /** 申請欄をすべて押せなくする（on=true）／押せるようにする（on=false） */
+  function lockForm(on) {
+    formFields().forEach(function (el) { el.disabled = on; });
+  }
+
+  /** 詳細を開く前の申請欄を控える（書きかけの内容を消さないため） */
+  function snapForm() {
+    return {
+      fields: formFields().map(function (el) {
+        // 添付の選択（type=file）は値を入れ直せないので、押せるかどうかだけ控える
+        return { el: el, value: el.type === 'file' ? null : el.value, checked: el.checked, disabled: el.disabled };
+      }),
+      files: S.files.slice(),
+      editing: S.editing,
+      title: $('formTitle').textContent,
+      submit: $('btnSubmit').textContent,
+      cancelHidden: $('btnCancelEdit').hidden,
+      cancelText: $('btnCancelEdit').textContent,
+      formMsg: $('formMsg').innerHTML
+    };
+  }
+
+  /** 詳細の表示を片付ける（見出し・戻る／複製ボタンを隠し、申請するボタンを出す） */
+  function closeViewUI() {
+    S.viewing = null;
+    $('viewBox').hidden = true;
+    $('viewBox').innerHTML = '';
+    $('btnBack').hidden = true;
+    $('btnCopy').hidden = true;
+    $('btnSubmit').hidden = false;
+    fillApplicants();   // 代理入力の欄を、ログインした人の役割どおりに出し直す
+  }
+
+  /** 詳細を閉じて、申請欄を詳細を開く前の状態に戻す */
+  function endView() {
+    if (!S.viewing) return;
+    var snap = S.viewing.snap;
+    closeViewUI();
+    // 申請者の選択肢は fillApplicants で作り直したので、そのあとに値を戻す
+    snap.fields.forEach(function (f) {
+      if (f.value !== null) f.el.value = f.value;
+      f.el.checked = f.checked;
+      f.el.disabled = f.disabled;
+    });
+    S.files = snap.files;
+    S.editing = snap.editing;
+    renderFiles();
+    formHints();
+    $('formTitle').textContent = snap.title;
+    $('btnSubmit').textContent = snap.submit;
+    $('btnCancelEdit').hidden = snap.cancelHidden;
+    $('btnCancelEdit').textContent = snap.cancelText;
+    $('formMsg').innerHTML = snap.formMsg;
+  }
+
+  /** 詳細の見出し：番号・申請者・状態・注意印・確認や承認の記録 */
+  function viewHead(e) {
+    var b = badgeOf(e);
+    var info = detailText(e).map(function (t) { return '<div class="meta">' + esc(t) + '</div>'; }).join('');
+    var tags = tagsOf(e);
+    return '<div class="no">' + esc(e.id) + ' ・ 申請者 ' + esc(e.applicantName) + (e.rev > 1 ? ' ・ 修正' + (e.rev - 1) + '回' : '') + '</div>' +
+      (tags ? '<div style="margin-top:4px">' + tags + '</div>' : '') +
+      info +
+      '<div style="margin-top:8px"><span class="badge ' + b[1] + '">' + esc(b[0]) + '</span> ' + flagsOf(e) + '</div>' +
+      extraOf(e);
+  }
+
+  /**
+   * 一覧の「詳細」：申請したときの画面（申請欄）に中身を入れ、入力できない状態で見せる。
+   * 操作（承認など）は一覧のカードで行う。ここでは「一覧に戻る」と「この内容で複製」だけ。
+   */
+  function startView(e) {
+    // すでに別の詳細を見ているなら、最初に控えた申請欄をそのまま持ち越す
+    var snap = S.viewing ? S.viewing.snap : snapForm();
+    S.viewing = { id: e.id, snap: snap };
+    // 修正ではないが、確認が要るかの表示に申請者の役割を使うため editing に入れる（送信はしない）
+    S.editing = { view: true, id: e.id, rev: e.rev, role: applicantRole(e) };
+    S.files = (e.files || []).slice();
+    fillForm(e);
+    lockForm(true);
+    $('proxyBox').hidden = true;   // 申請者は見出しに出す
+    $('viewBox').innerHTML = viewHead(e);
+    $('viewBox').hidden = false;
+    $('formTitle').textContent = '申請内容（' + e.id + '）';
+    $('btnSubmit').hidden = true;
+    $('btnCancelEdit').hidden = true;
+    $('btnBack').hidden = false;
+    $('btnCopy').hidden = !e.mine;
+    $('btnCopy').dataset.id = e.id;
+    renderFiles();
+    formHints();
+    $('whoLine').hidden = true;    // 「ログインした人で決まります」は詳細では紛らわしい
+    note($('formMsg'), '');
+    note($('fileMsg'), '');
+    showTab('new');
+  }
+
+  /**
+   * 「複製」：申請 e の中身を写した新しい申請として、申請欄を開く。
+   * 写さないもの：添付、事前承認・相見積・事前連絡のチェック（その支出ごとに付け直す）。
+   * 日付と出張の日程は今日、段階は精算から始める。元の申請は変わらない。
+   */
+  function startCopy(e) {
+    if (S.viewing) closeViewUI();   // 複製すると申請欄を入れ替えるので、控えは戻さない
+    lockForm(false);
+    resetForm();
+    fillForm(e);
+    $('f_mode').value = 'settle';
+    $('f_date').value = S.today;
+    $('f_from').value = S.today;
+    $('f_to').value = S.today;
+    $('f_pre').checked = false;
+    $('f_quote').checked = false;
+    $('f_notice').checked = false;
+    // 代理入力の申請は、今も代理入力できる人（承認者）が複製したときだけ申請者を写す
+    var proxy = !!e.proxy && !$('proxyBox').hidden;
+    $('f_proxy').checked = proxy;
+    $('f_applicant').value = proxy ? e.applicantName : '';
+    renderFiles();
+    formHints();
+    $('formTitle').textContent = '複製して申請（元：' + e.id + '）';
+    $('btnCancelEdit').textContent = '複製をやめる';
+    $('btnCancelEdit').hidden = false;
+    showTab('new');
+    note($('formMsg'), e.id + ' の内容を写しました。日付・金額・添付・チェックを確かめてから申請してください。', 'i');
+  }
+
   /** 申請する／再申請する。入力の確かめはサーバーで行い、だめならその文面を出す */
   function submitForm() {
+    if (S.viewing) return;   // 詳細では送らない（ボタンも隠している）
     if (S.uploading) { note($('formMsg'), '添付の保存が終わるまで待ってください。', 'w'); return; }
     var trip = $('f_kind').value === 'trip';
     var car = !trip && $('f_car').checked;
@@ -718,10 +881,38 @@
    *   事前承認の取消 … 承認者、事前承認済のとき
    *   精算する … 本人、事前承認済のとき（修正・取下げは、事前申請中・事前承認済・差戻しのとき）
    */
+  /** 状態の表示名とバッジの色（カードと詳細で共通） */
+  function badgeOf(e) {
+    if (e.status === 'rejected' && e.phase === 'plan') return ['差戻し（事前申請）', 'b-bad'];
+    return ST[e.status] || [e.status, 'b-m'];
+  }
+
+  /** 種類・代理入力・関係者取引の札（カードと詳細で共通） */
+  function tagsOf(e) {
+    return (e.phase === 'plan' ? '<span class="tag">事前申請（見込み）</span>' : '') +
+      (e.kind === 'trip' ? '<span class="tag">出張・研修</span>' : '') +
+      (e.proxy ? '<span class="tag">代理入力（入力：' + esc(e.enteredByName) + '）</span>' : '') +
+      (e.related ? '<span class="tag">関係者との取引</span>' : '');
+  }
+
+  /** 注意印（カードと詳細で共通） */
+  function flagsOf(e) {
+    return (e.flags || []).map(function (f) { return '<span class="flag">⚠ ' + esc(f) + '</span>'; }).join('');
+  }
+
+  /** 状態ごとの記録（差戻し理由・承認・事前承認・支払）（カードと詳細で共通） */
+  function extraOf(e) {
+    var st = e.status;
+    if (st === 'rejected' && e.note) return '<div class="note b">差戻し理由：' + esc(e.note) + '</div>';
+    if (st === 'approved') return '<div class="meta" style="margin-top:6px">承認：' + esc(e.apBy) + '（' + esc(dstr(e.apAt)) + '）</div>';
+    if (st === 'preApproved') return '<div class="meta" style="margin-top:6px">事前承認：' + esc(e.apBy) + '（' + esc(dstr(e.apAt)) + '）。支出が済んだら「精算する」から申請してください。</div>';
+    if (st === 'paid') return '<div class="note o">' + esc(e.paidDate) + ' 支払済' + (e.ref ? '（' + esc(e.ref) + '）' : '') + '</div>';
+    return '';
+  }
+
   function card(e) {
-    var st = e.status, b = ST[st] || [st, 'b-m'], id = esc(e.id);
+    var st = e.status, b = badgeOf(e), id = esc(e.id);
     var plan = e.phase === 'plan';
-    if (st === 'rejected' && plan) b = ['差戻し（事前申請）', 'b-bad'];
     var waitCheck = e.needCheck && !e.checked;
     var act = '';
     if (isChecker() && (st === 'pending' || st === 'prePending') && waitCheck && !e.mine) {
@@ -758,16 +949,12 @@
       act += '<div class="row"><button class="btn ghost" data-act="edit" data-id="' + id + '">' + (plan ? '修正' : '修正して再申請') + '</button>' +
         '<button class="btn bad" data-act="withdraw" data-id="' + id + '">取り下げ</button></div>';
     }
-    var extra = '';
-    if (st === 'rejected' && e.note) extra = '<div class="note b">差戻し理由：' + esc(e.note) + '</div>';
-    if (st === 'approved') extra = '<div class="meta" style="margin-top:6px">承認：' + esc(e.apBy) + '（' + esc(dstr(e.apAt)) + '）</div>';
-    if (st === 'preApproved') extra = '<div class="meta" style="margin-top:6px">事前承認：' + esc(e.apBy) + '（' + esc(dstr(e.apAt)) + '）。支出が済んだら「精算する」から申請してください。</div>';
-    if (st === 'paid') extra = '<div class="note o">' + esc(e.paidDate) + ' 支払済' + (e.ref ? '（' + esc(e.ref) + '）' : '') + '</div>';
-    var flags = (e.flags || []).map(function (f) { return '<span class="flag">⚠ ' + esc(f) + '</span>'; }).join('');
-    var tags = (plan ? '<span class="tag">事前申請（見込み）</span>' : '') +
-      (e.kind === 'trip' ? '<span class="tag">出張・研修</span>' : '') +
-      (e.proxy ? '<span class="tag">代理入力（入力：' + esc(e.enteredByName) + '）</span>' : '') +
-      (e.related ? '<span class="tag">関係者との取引</span>' : '');
+    // 詳細は誰でも見られる。複製は自分の申請（代理で入力した申請を含む＝mine）だけ
+    act += '<div class="row"><button class="btn ghost" data-act="view" data-id="' + id + '">詳細</button>' +
+      (e.mine ? '<button class="btn ghost" data-act="copy" data-id="' + id + '">複製</button>' : '') + '</div>';
+    var extra = extraOf(e);
+    var flags = flagsOf(e);
+    var tags = tagsOf(e);
     var info = detailText(e).map(function (t) { return '<div class="meta">' + esc(t) + '</div>'; }).join('');
     var files = (e.files || []).map(function (f) {
       return '<button class="fbtn" data-act="file" data-fid="' + esc(f.id) + '">📎 ' + esc(FILE_KIND_LABEL[f.kind] || f.kind) + '：' + esc(f.name) + '</button>';
@@ -1113,6 +1300,10 @@
       startEdit(e);
     } else if (a === 'settle') {
       startSettle(e);
+    } else if (a === 'view') {
+      startView(e);
+    } else if (a === 'copy') {
+      startCopy(e);
     }
   }
 
@@ -1139,6 +1330,9 @@
     ['f_mode', 'f_kind', 'f_stay', 'f_car', 'f_proxy', 'f_applicant', 'f_related'].forEach(function (id) { $(id).addEventListener('change', formHints); });
     $('f_file').addEventListener('change', uploadFile);
     $('fileList').addEventListener('click', function (ev) {
+      // 詳細では、添付は開くだけ（外すボタンは出さない）
+      var o = ev.target.closest('button[data-act="file"]');
+      if (o) { openFile(o.dataset.fid); return; }
       var b = ev.target.closest('button[data-fdel]');
       if (!b) return;
       S.files.splice(Number(b.dataset.fdel), 1);
@@ -1147,6 +1341,12 @@
     });
     $('btnSubmit').addEventListener('click', submitForm);
     $('btnCancelEdit').addEventListener('click', function () { resetForm(); note($('formMsg'), ''); });
+    // 詳細の「一覧に戻る」（申請欄は showTab の中で元に戻す）と「この内容で複製」
+    $('btnBack').addEventListener('click', function () { showTab('list'); });
+    $('btnCopy').addEventListener('click', function () {
+      var e = findExpense($('btnCopy').dataset.id);
+      if (e) startCopy(e);
+    });
 
     $('list').addEventListener('click', onActionClick);
     $('settle').addEventListener('click', onActionClick);
